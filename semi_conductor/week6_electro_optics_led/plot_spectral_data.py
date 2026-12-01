@@ -107,7 +107,7 @@ def plot_spectra(spectra: list[Spectrum], led_name: str = "red LED",
         ax.set_xlim(*wl_range)
  
     ax.set_xlabel("Wavelength / nm")
-    ax.set_ylabel(f"Counts / {count_unit}")
+    ax.set_ylabel(f"Counts / ms")
     ax.set_title(title)
     ax.legend()
     ax.grid(True, linestyle="--", alpha=0.5)
