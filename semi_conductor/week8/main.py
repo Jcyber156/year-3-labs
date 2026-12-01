@@ -216,6 +216,41 @@ def plot_iv(data: LEDData, config: AnalysisConfig) -> tuple[Figure, Optional[Fit
     return fig, fit
 
 
+def plot_iv_comparison(
+    low_temperature_data: LEDData,
+    room_temperature_data: LEDData,
+) -> Figure:
+    """Compare low-temperature and room-temperature I/V measurements."""
+    fig, ax = plt.subplots()
+    ax.errorbar(
+        low_temperature_data.voltage.mean,
+        low_temperature_data.current.mean,
+        yerr=low_temperature_data.current.unc,
+        xerr=low_temperature_data.voltage.unc,
+        fmt="o",
+        markersize=5,
+        capsize=3,
+        label="Low temperature (77 K)",
+    )
+    ax.errorbar(
+        room_temperature_data.voltage.mean,
+        room_temperature_data.current.mean,
+        yerr=room_temperature_data.current.unc,
+        xerr=room_temperature_data.voltage.unc,
+        fmt="s",
+        markersize=5,
+        capsize=3,
+        label="Room temperature",
+    )
+    ax.set_xlabel("Voltage / V")
+    ax.set_ylabel("Current / A")
+    ax.set_title("I/V characteristics at low and room temperatures")
+    ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend()
+    fig.tight_layout()
+    return fig
+
+
 def plot_ln_iv(data: LEDData, config: AnalysisConfig) -> tuple[Figure, list]:
     """ln(I) vs V with one linear fit per region in config.ln_iv_fits."""
     ln_i, ln_i_unc = ln_with_uncertainty(data.current.mean, data.current.unc)
@@ -525,8 +560,20 @@ def run_analysis(config: AnalysisConfig, show: bool = True) -> dict:
 
 
 if __name__ == "__main__":
-    run_analysis(AnalysisConfig(
+    low_temperature_config = AnalysisConfig(
         file_prefix="lt_data/i_v_data_",
         n_runs=4,
+        led_name="LED at 77 K",
         temperature_k=77.0,
-    ))
+    )
+    room_temperature_config = AnalysisConfig(
+        file_prefix="i_v_data_",
+        n_runs=4,
+        led_name="LED at room temperature",
+    )
+    plot_iv_comparison(
+        load_led_data(low_temperature_config),
+        load_led_data(room_temperature_config),
+    )
+    run_analysis(low_temperature_config, show=False)
+    plt.show()

@@ -182,8 +182,11 @@ def thermal_quenching_intensity(
 def spectral_metrics(
     wavelength_nm: np.ndarray,
     counts_per_ms: np.ndarray,
+    wavelength_uncertainty_nm: float = 1.0,
 ) -> dict[str, float]:
     """Return baseline-corrected integrated intensity, peak energy and FWHM."""
+    if not np.isfinite(wavelength_uncertainty_nm) or wavelength_uncertainty_nm < 0:
+        raise ValueError("Wavelength uncertainty must be finite and non-negative.")
     valid = np.isfinite(wavelength_nm) & np.isfinite(counts_per_ms)
     wavelength_nm = wavelength_nm[valid]
     counts_per_ms = counts_per_ms[valid]
@@ -222,6 +225,11 @@ def spectral_metrics(
         "peak_wavelength_nm": peak_wavelength_nm,
         "peak_energy_eV": HC_EV_NM / peak_wavelength_nm,
         "fwhm_nm": fwhm_nm,
+        "fwhm_uncertainty_nm": (
+            float(np.sqrt(2) * wavelength_uncertainty_nm)
+            if np.isfinite(fwhm_nm)
+            else float("nan")
+        ),
     }
 
 
@@ -284,8 +292,11 @@ def plot_spectral_vary_t(
     temperatures_k: list[float] = []
     peak_wavelengths_nm: list[float] = []
     peak_energies_ev: list[float] = []
+    peak_energy_uncertainties_ev: list[tuple[float, float]] = []
     integrated_intensities: list[float] = []
     fwhm_nm: list[float] = []
+    fwhm_uncertainties_nm: list[float] = []
+    wavelength_uncertainty_nm = 1.0
 
     for spectrum in spectra:
         temperature_k = spectrum.current / 100
@@ -296,12 +307,27 @@ def plot_spectral_vary_t(
             label=f"{temperature_k:.2f} K",
             linewidth=1.5,
         )
-        metrics = spectral_metrics(spectrum.wavelength, counts_per_ms)
+        metrics = spectral_metrics(
+            spectrum.wavelength,
+            counts_per_ms,
+            wavelength_uncertainty_nm=wavelength_uncertainty_nm,
+        )
         temperatures_k.append(temperature_k)
         peak_wavelengths_nm.append(metrics["peak_wavelength_nm"])
         peak_energies_ev.append(metrics["peak_energy_eV"])
+        peak_wavelength_nm = metrics["peak_wavelength_nm"]
+        peak_energy_ev = metrics["peak_energy_eV"]
+        peak_energy_uncertainties_ev.append(
+            (
+                peak_energy_ev
+                - HC_EV_NM / (peak_wavelength_nm + wavelength_uncertainty_nm),
+                HC_EV_NM / (peak_wavelength_nm - wavelength_uncertainty_nm)
+                - peak_energy_ev,
+            )
+        )
         integrated_intensities.append(metrics["integrated_intensity"])
         fwhm_nm.append(metrics["fwhm_nm"])
+        fwhm_uncertainties_nm.append(metrics["fwhm_uncertainty_nm"])
 
     ax.set_xlabel("Wavelength / nm")
     ax.set_ylabel("Counts per ms")
@@ -319,59 +345,282 @@ def plot_spectral_vary_t(
 
     temperature_array = np.asarray(temperatures_k, dtype=float)
     energy_array = np.asarray(peak_energies_ev, dtype=float)
+    energy_uncertainty_array = np.asarray(
+        peak_energy_uncertainties_ev, dtype=float
+    ).T
     intensity_array = np.asarray(integrated_intensities, dtype=float)
     fwhm_array = np.asarray(fwhm_nm, dtype=float)
+    fwhm_uncertainty_array = np.asarray(fwhm_uncertainties_nm, dtype=float)
 
-    varshni_params, varshni_covariance = curve_fit(
-        varshni_energy,
-        temperature_array,
-        energy_array,
-        p0=[float(np.max(energy_array) + 0.01), 4e-4, 200],
+    varshni_fit_count = 8
+    if temperature_array.size < varshni_fit_count:
+        raise RuntimeError(
+            f"The Varshni fit requires at least {varshni_fit_count} temperature points."
+        )
+    varshni_fit_temperature = temperature_array[-varshni_fit_count:]
+    varshni_fit_energy = energy_array[-varshni_fit_count:]
+    varshni_beta_lower_bound = 1.0
+    varshni_beta_upper_bound = 170
+    varshni_beta_initial = (
+        varshni_beta_lower_bound + varshni_beta_upper_bound
+    ) / 2
+    varshni_alpha_fixed = 3.63e-4
+
+    def varshni_energy_fixed_alpha(
+        temperature_k: np.ndarray,
+        energy_0_ev: float,
+        beta_k: float,
+    ) -> np.ndarray:
+        return varshni_energy(
+            temperature_k, energy_0_ev, varshni_alpha_fixed, beta_k
+        )
+
+    fitted_params, fitted_covariance = curve_fit(
+        varshni_energy_fixed_alpha,
+        varshni_fit_temperature,
+        varshni_fit_energy,
+        p0=[
+            float(np.max(varshni_fit_energy) + 0.01),
+            varshni_beta_initial,
+        ],
         bounds=(
-            [float(np.min(energy_array) - 0.2), 0.0, 1.0],
-            [float(np.max(energy_array) + 0.5), 0.01, 5000.0],
+            [
+                float(np.min(varshni_fit_energy) - 0.2),
+                varshni_beta_lower_bound,
+            ],
+            [
+                float(np.max(varshni_fit_energy) + 0.5),
+                varshni_beta_upper_bound,
+            ],
         ),
         maxfev=100000,
     )
+    varshni_params = np.array(
+        [fitted_params[0], varshni_alpha_fixed, fitted_params[1]]
+    )
+    varshni_covariance = np.zeros((3, 3))
+    varshni_covariance[np.ix_([0, 2], [0, 2])] = fitted_covariance
     varshni_errors = np.sqrt(np.maximum(np.diag(varshni_covariance), 0))
-    varshni_beta_at_bound = bool(
-        np.isclose(varshni_params[2], 5000.0, rtol=1e-4)
+    varshni_beta_at_lower_bound = bool(
+        np.isclose(
+            varshni_params[2],
+            varshni_beta_lower_bound,
+            rtol=1e-3,
+            atol=1e-3,
+        )
+    )
+    varshni_beta_at_upper_bound = bool(
+        np.isclose(varshni_params[2], varshni_beta_upper_bound, rtol=1e-4)
+    )
+    varshni_beta_at_bound = (
+        varshni_beta_at_lower_bound or varshni_beta_at_upper_bound
     )
     varshni_rms_residual = float(
         np.sqrt(
             np.mean(
-                (energy_array - varshni_energy(temperature_array, *varshni_params))
+                (
+                    varshni_fit_energy
+                    - varshni_energy(varshni_fit_temperature, *varshni_params)
+                )
                 ** 2
             )
         )
     )
     if varshni_beta_at_bound:
         print(
-            "Warning: Varshni beta reached its 5000 K fit bound; "
+            "Warning: Varshni beta reached a fit bound; "
             "treat the fitted parameters as poorly constrained."
         )
-    temp_fit = np.linspace(float(np.min(temperature_array)),
-                           float(np.max(temperature_array)), 300)
+    varshni_e0_uncertainty = float(varshni_errors[0])
+    varshni_free_params, varshni_free_covariance = curve_fit(
+        varshni_energy,
+        varshni_fit_temperature,
+        varshni_fit_energy,
+        p0=[
+            float(np.max(varshni_fit_energy) + 0.01),
+            varshni_alpha_fixed,
+            varshni_beta_initial,
+        ],
+        bounds=(
+            [
+                float(np.min(varshni_fit_energy) - 0.2),
+                0.0,
+                varshni_beta_lower_bound,
+            ],
+            [
+                float(np.max(varshni_fit_energy) + 0.5),
+                0.01,
+                varshni_beta_upper_bound,
+            ],
+        ),
+        maxfev=100000,
+    )
+    varshni_free_errors = np.sqrt(
+        np.maximum(np.diag(varshni_free_covariance), 0)
+    )
+    varshni_free_e0_uncertainty = float(varshni_free_errors[0])
+    varshni_free_beta_at_bound = bool(
+        np.isclose(
+            varshni_free_params[2],
+            varshni_beta_lower_bound,
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        or np.isclose(
+            varshni_free_params[2],
+            varshni_beta_upper_bound,
+            rtol=1e-4,
+        )
+    )
+    varshni_free_rms_residual = float(
+        np.sqrt(
+            np.mean(
+                (
+                    varshni_fit_energy
+                    - varshni_energy(
+                        varshni_fit_temperature, *varshni_free_params
+                    )
+                )
+                ** 2
+            )
+        )
+    )
+    if varshni_free_beta_at_bound:
+        print(
+            "Warning: free-alpha Varshni beta reached a fit bound; "
+            "treat the fitted parameters as poorly constrained."
+        )
+    print(
+        f"Fixed-alpha Varshni fit: E0={varshni_params[0]:.6f} +/- "
+        f"{varshni_e0_uncertainty:.6f} eV, "
+        f"alpha={varshni_alpha_fixed:.6g} eV/K (fixed), "
+        f"beta={varshni_params[2]:.3f} +/- {varshni_errors[2]:.3f} K"
+    )
+    print(
+        f"Free-alpha Varshni fit: E0={varshni_free_params[0]:.6f} +/- "
+        f"{varshni_free_e0_uncertainty:.6f} eV, "
+        f"alpha={varshni_free_params[1]:.6g} +/- "
+        f"{varshni_free_errors[1]:.2g} eV/K, "
+        f"beta={varshni_free_params[2]:.3f} +/- "
+        f"{varshni_free_errors[2]:.3f} K"
+    )
+    varshni_temp_fit = np.linspace(
+        0.0,
+        float(np.max(varshni_fit_temperature)),
+        300,
+    )
 
     energy_fig, energy_ax = plt.subplots(figsize=(8, 5))
+    varshni_fit_energy_curve = varshni_energy(varshni_temp_fit, *varshni_params)
+    varshni_fit_jacobian = np.column_stack(
+        (
+            np.ones_like(varshni_temp_fit),
+            -(varshni_temp_fit**2) / (varshni_temp_fit + varshni_params[2]),
+            varshni_params[1]
+            * varshni_temp_fit**2
+            / (varshni_temp_fit + varshni_params[2]) ** 2,
+        )
+    )
+    varshni_fit_variance = np.einsum(
+        "ij,jk,ik->i",
+        varshni_fit_jacobian,
+        varshni_covariance,
+        varshni_fit_jacobian,
+    )
+    varshni_fit_uncertainty = np.sqrt(np.maximum(varshni_fit_variance, 0.0))
+    varshni_free_energy_curve = varshni_energy(
+        varshni_temp_fit, *varshni_free_params
+    )
+    varshni_free_jacobian = np.column_stack(
+        (
+            np.ones_like(varshni_temp_fit),
+            -(varshni_temp_fit**2) / (varshni_temp_fit + varshni_free_params[2]),
+            varshni_free_params[1]
+            * varshni_temp_fit**2
+            / (varshni_temp_fit + varshni_free_params[2]) ** 2,
+        )
+    )
+    varshni_free_variance = np.einsum(
+        "ij,jk,ik->i",
+        varshni_free_jacobian,
+        varshni_free_covariance,
+        varshni_free_jacobian,
+    )
+    varshni_free_uncertainty = np.sqrt(
+        np.maximum(varshni_free_variance, 0.0)
+    )
     energy_ax.errorbar(
         temperature_array,
         energy_array,
+        yerr=energy_uncertainty_array,
         xerr=temperature_uncertainty_k,
         fmt="o",
-        label="Measured peak transition energy",
+        capsize=3,
+        label="Measured peaks (±1 nm wavelength uncertainty)",
+        ecolor="black"
+    )
+    energy_ax.fill_between(
+        varshni_temp_fit,
+        varshni_fit_energy_curve - varshni_fit_uncertainty,
+        varshni_fit_energy_curve + varshni_fit_uncertainty,
+        alpha=0.2,
+        label="Fixed-α fit ±1σ (approx.)",
+    )
+    energy_ax.fill_between(
+        varshni_temp_fit,
+        varshni_free_energy_curve - varshni_free_uncertainty,
+        varshni_free_energy_curve + varshni_free_uncertainty,
+        color="tab:orange",
+        alpha=0.15,
+        label="Free-α fit ±1σ (approx.)",
+    )
+    energy_ax.errorbar(
+        0.0,
+        varshni_params[0],
+        yerr=varshni_e0_uncertainty,
+        fmt="s",
+        markersize=5,
+        capsize=3,
+        label="Extrapolated $E_0$ (1σ)",
     )
     energy_ax.plot(
-        temp_fit,
-        varshni_energy(temp_fit, *varshni_params),
+        varshni_temp_fit,
+        varshni_fit_energy_curve,
         label=(
-            f"Varshni fit: E₀={varshni_params[0]:.4f} eV, "
-            f"α={varshni_params[1]:.2g} eV/K, β={varshni_params[2]:.1f} K"
+            f"Varshni fit (last {varshni_fit_count} points): "
+            f"E₀={varshni_params[0]:.4f} ± "
+            f"{varshni_e0_uncertainty:.4f} eV, "
+            f"α={varshni_params[1]:.2g} eV/K (fixed), "
+            f"β={varshni_params[2]:.1f} K"
+        ),
+    )
+    energy_ax.errorbar(
+        0.0,
+        varshni_free_params[0],
+        yerr=varshni_free_e0_uncertainty,
+        fmt="D",
+        color="tab:purple",
+        markersize=5,
+        capsize=3,
+        label="Free-fit extrapolated $E_0$ (1σ)",
+    )
+    energy_ax.plot(
+        varshni_temp_fit,
+        varshni_free_energy_curve,
+        color="tab:orange",
+        linestyle="--",
+        label=(
+            f"Free-α fit: E₀={varshni_free_params[0]:.4f} ± "
+            f"{varshni_free_e0_uncertainty:.4f} eV, "
+            f"α={varshni_free_params[1]:.2g} ± "
+            f"{varshni_free_errors[1]:.1g} eV/K, "
+            f"β={varshni_free_params[2]:.1f} ± "
+            f"{varshni_free_errors[2]:.1f} K"
         ),
     )
     energy_ax.set_xlabel("Nominal temperature / K")
     energy_ax.set_ylabel("Peak photon energy / eV")
-    energy_ax.set_title(f"Varshni fit to peak transition energy: {led_name}")
+    energy_ax.set_title(f"Varshni fit to peak transition energy: {led_name} (fitted between 150K-295K)")
     energy_ax.grid(True, linestyle="--", alpha=0.5)
     energy_ax.legend()
     energy_fig.tight_layout()
@@ -385,18 +634,70 @@ def plot_spectral_vary_t(
         maxfev=100000,
     )
     quench_errors = np.sqrt(np.maximum(np.diag(quench_covariance), 0))
+    quench_residuals = intensity_array - thermal_quenching_intensity(
+        temperature_array, *quench_params
+    )
+    quench_degrees_of_freedom = intensity_array.size - quench_params.size
+    if quench_degrees_of_freedom <= 0:
+        raise RuntimeError(
+            "Not enough temperature points to estimate intensity residual uncertainty."
+        )
+    quench_residual_uncertainty = float(
+        np.sqrt(
+            np.sum(quench_residuals**2) / quench_degrees_of_freedom
+        )
+    )
+    quench_temp_fit = np.linspace(
+        float(np.min(temperature_array)),
+        float(np.max(temperature_array)),
+        300,
+    )
+    quench_fit_values = thermal_quenching_intensity(
+        quench_temp_fit, *quench_params
+    )
+    quench_exp = np.exp(
+        -quench_params[2] / (K_B_EV * quench_temp_fit)
+    )
+    quench_denominator = 1 + quench_params[1] * quench_exp
+    quench_jacobian = np.column_stack(
+        (
+            1 / quench_denominator,
+            -quench_params[0] * quench_exp / quench_denominator**2,
+            quench_params[0]
+            * quench_params[1]
+            * quench_exp
+            / (K_B_EV * quench_temp_fit * quench_denominator**2),
+        )
+    )
+    quench_fit_variance = np.einsum(
+        "ij,jk,ik->i", quench_jacobian, quench_covariance, quench_jacobian
+    )
+    quench_fit_uncertainty = np.sqrt(np.maximum(quench_fit_variance, 0))
     intensity_fig, intensity_ax = plt.subplots(figsize=(8, 5))
+    intensity_ax.fill_between(
+        quench_temp_fit,
+        quench_fit_values - quench_fit_uncertainty,
+        quench_fit_values + quench_fit_uncertainty,
+        alpha=0.2,
+        label="1σ fit-parameter uncertainty",
+    )
     intensity_ax.errorbar(
         temperature_array,
         intensity_array,
         xerr=temperature_uncertainty_k,
+        yerr=quench_residual_uncertainty,
         fmt="o",
-        label="Integrated EL intensity",
+        capsize=3,
+        label="Integrated EL intensity (±1σ residual scatter)",
+        ecolor="black",
     )
     intensity_ax.plot(
-        temp_fit,
-        thermal_quenching_intensity(temp_fit, *quench_params),
-        label=f"Quenching fit: Ea={quench_params[2]:.4f} eV",
+        quench_temp_fit,
+        quench_fit_values,
+        label=(
+            f"Quenching fit: Ea={quench_params[2]:.4f} "
+            f"± {quench_errors[2]:.4f} eV"
+        ),
     )
     intensity_ax.set_xlabel("Nominal temperature / K")
     intensity_ax.set_ylabel("Integrated counts / ms·nm")
@@ -406,25 +707,121 @@ def plot_spectral_vary_t(
     intensity_fig.tight_layout()
 
     plateau_intensity = float(quench_params[0])
-    arrhenius_mask = intensity_array < plateau_intensity
+    arrhenius_mask = (
+        (intensity_array > 0) & (intensity_array < plateau_intensity)
+    )
+    arrhenius_intensity = intensity_array[arrhenius_mask]
     arrhenius_x = 1 / temperature_array[arrhenius_mask]
-    arrhenius_y = np.log(
-        plateau_intensity / intensity_array[arrhenius_mask] - 1
+    arrhenius_y = np.log(plateau_intensity / arrhenius_intensity - 1)
+    arrhenius_y_uncertainty = np.sqrt(
+        (
+            quench_errors[0]
+            / (plateau_intensity - arrhenius_intensity)
+        )
+        ** 2
+        + (
+            plateau_intensity
+            * quench_residual_uncertainty
+            / (
+                arrhenius_intensity
+                * (plateau_intensity - arrhenius_intensity)
+            )
+        )
+        ** 2
+    )
+    arrhenius_x_uncertainty = (
+        None
+        if temperature_uncertainty_k is None
+        else temperature_uncertainty_k
+        / temperature_array[arrhenius_mask] ** 2
     )
     if arrhenius_x.size < 2:
         raise RuntimeError(
             "The fitted quenching plateau does not yield enough Arrhenius points."
         )
-    arrhenius_slope, arrhenius_intercept = np.polyfit(
-        arrhenius_x, arrhenius_y, 1
+    arrhenius_x_sigma = (
+        np.zeros_like(arrhenius_x)
+        if arrhenius_x_uncertainty is None
+        else arrhenius_x_uncertainty
+    )
+    arrhenius_coefficients = np.polyfit(
+        arrhenius_x, arrhenius_y, 1, w=1 / arrhenius_y_uncertainty
+    )
+    for _ in range(10):
+        arrhenius_effective_y_uncertainty = np.sqrt(
+            arrhenius_y_uncertainty**2
+            + (arrhenius_coefficients[0] * arrhenius_x_sigma) ** 2
+        )
+        updated_coefficients, arrhenius_covariance = np.polyfit(
+            arrhenius_x,
+            arrhenius_y,
+            1,
+            w=1 / arrhenius_effective_y_uncertainty,
+            cov="unscaled",
+        )
+        converged = np.allclose(
+            updated_coefficients,
+            arrhenius_coefficients,
+            rtol=1e-8,
+            atol=1e-12,
+        )
+        arrhenius_coefficients = updated_coefficients
+        if converged:
+            break
+    arrhenius_slope, arrhenius_intercept = arrhenius_coefficients
+    arrhenius_slope_uncertainty = float(
+        np.sqrt(max(arrhenius_covariance[0, 0], 0))
     )
     arrhenius_activation_energy_ev = float(-arrhenius_slope * K_B_EV)
+    arrhenius_activation_energy_uncertainty_ev = float(
+        K_B_EV * arrhenius_slope_uncertainty
+    )
+    arrhenius_fit_temperature = np.linspace(
+        float(np.min(arrhenius_x)), float(np.max(arrhenius_x)), 200
+    )
+    arrhenius_fit_design = np.column_stack(
+        (arrhenius_fit_temperature, np.ones_like(arrhenius_fit_temperature))
+    )
+    arrhenius_fit_uncertainty = np.sqrt(
+        np.maximum(
+            np.einsum(
+                "ij,jk,ik->i",
+                arrhenius_fit_design,
+                arrhenius_covariance,
+                arrhenius_fit_design,
+            ),
+            0,
+        )
+    )
     arrhenius_fig, arrhenius_ax = plt.subplots(figsize=(8, 5))
-    arrhenius_ax.plot(arrhenius_x, arrhenius_y, "o", label="Transformed data")
-    arrhenius_ax.plot(
+    arrhenius_ax.errorbar(
         arrhenius_x,
-        arrhenius_slope * arrhenius_x + arrhenius_intercept,
-        label=f"Linear fit: Ea={arrhenius_activation_energy_ev:.4f} eV",
+        arrhenius_y,
+        xerr=arrhenius_x_uncertainty,
+        yerr=arrhenius_y_uncertainty,
+        fmt="o",
+        capsize=3,
+        ecolor="black",
+        label="Transformed data (intensity uncertainty from fit residuals)",
+    )
+    arrhenius_ax.fill_between(
+        arrhenius_fit_temperature,
+        arrhenius_slope * arrhenius_fit_temperature
+        + arrhenius_intercept
+        - arrhenius_fit_uncertainty,
+        arrhenius_slope * arrhenius_fit_temperature
+        + arrhenius_intercept
+        + arrhenius_fit_uncertainty,
+        alpha=0.2,
+        label="1σ weighted-fit parameter uncertainty",
+    )
+    arrhenius_ax.plot(
+        arrhenius_fit_temperature,
+        arrhenius_slope * arrhenius_fit_temperature + arrhenius_intercept,
+        label=(
+            f"Weighted fit: Ea={arrhenius_activation_energy_ev:.4f} "
+            f"± {arrhenius_activation_energy_uncertainty_ev:.4f} eV"
+        ),
     )
     arrhenius_ax.set_xlabel("1 / T / K$^{-1}$")
     arrhenius_ax.set_ylabel(r"$\ln(I_0/I - 1)$")
@@ -438,12 +835,18 @@ def plot_spectral_vary_t(
         temperature_array,
         fwhm_array,
         xerr=temperature_uncertainty_k,
+        yerr=fwhm_uncertainty_array,
         fmt="o",
+        capsize=3,
+        ecolor="black",
+        label="Wavelength uncertainty only (1 nm per edge)",
     )
     fwhm_ax.set_xlabel("Nominal temperature / K")
     fwhm_ax.set_ylabel("Spectral FWHM / nm")
+    fwhm_ax.set_ylim(30)
     fwhm_ax.set_title(f"Spectral width vs temperature: {led_name}")
     fwhm_ax.grid(True, linestyle="--", alpha=0.5)
+    fwhm_ax.legend()
     fwhm_fig.tight_layout()
 
     log_fig, log_ax = plt.subplots(figsize=(8, 5))
@@ -457,8 +860,9 @@ def plot_spectral_vary_t(
         )
     log_ax.set_yscale("log")
     log_ax.set_xlabel("Photon energy / eV")
+    log_ax.set_ylim(1)
     log_ax.set_ylabel("Counts per ms (log scale)")
-    log_ax.set_title(f"Log-scale EL spectra for {led_name}")
+    log_ax.set_title(f"Log-scale EL spectra for {led_name} at around 1.2mA")
     log_ax.grid(True, which="both", linestyle="--", alpha=0.5)
     log_ax.legend(title="Temperature")
     log_fig.tight_layout()
@@ -484,21 +888,51 @@ def plot_spectral_vary_t(
         "peak_energy_eV": peak_energies_ev,
         "integrated_intensity_counts_per_ms_nm": integrated_intensities,
         "fwhm_nm": fwhm_nm,
+        "fwhm_uncertainty_nm": fwhm_uncertainties_nm,
         "varshni_parameters": {
             "E0_eV": float(varshni_params[0]),
+            "E0_standard_error_eV": varshni_e0_uncertainty,
             "alpha_eV_per_K": float(varshni_params[1]),
+            "alpha_fixed": True,
             "beta_K": float(varshni_params[2]),
             "standard_errors": varshni_errors.tolist(),
             "rms_residual_eV": varshni_rms_residual,
-            "beta_at_upper_bound": varshni_beta_at_bound,
+            "beta_at_lower_bound": varshni_beta_at_lower_bound,
+            "beta_at_upper_bound": varshni_beta_at_upper_bound,
+            "fit_temperature_K": varshni_fit_temperature.tolist(),
+        },
+        "varshni_parameters_free_alpha": {
+            "E0_eV": float(varshni_free_params[0]),
+            "E0_standard_error_eV": varshni_free_e0_uncertainty,
+            "alpha_eV_per_K": float(varshni_free_params[1]),
+            "alpha_standard_error_eV_per_K": float(varshni_free_errors[1]),
+            "beta_K": float(varshni_free_params[2]),
+            "beta_standard_error_K": float(varshni_free_errors[2]),
+            "rms_residual_eV": varshni_free_rms_residual,
+            "beta_at_bound": varshni_free_beta_at_bound,
+            "fit_temperature_K": varshni_fit_temperature.tolist(),
         },
         "quenching_parameters": {
             "I0": float(quench_params[0]),
             "quenching_factor": float(quench_params[1]),
             "activation_energy_eV": float(quench_params[2]),
             "standard_errors": quench_errors.tolist(),
+            "residual_standard_deviation": quench_residual_uncertainty,
         },
         "arrhenius_activation_energy_eV": arrhenius_activation_energy_ev,
+        "arrhenius_activation_energy_standard_error_eV": (
+            arrhenius_activation_energy_uncertainty_ev
+        ),
+        "arrhenius_uncertainties": {
+            "inverse_temperature_K_inv": (
+                None
+                if arrhenius_x_uncertainty is None
+                else arrhenius_x_uncertainty.tolist()
+            ),
+            "ln_intensity_ratio": arrhenius_y_uncertainty.tolist(),
+            "integrated_intensity_residual_std": quench_residual_uncertainty,
+            "activation_energy_eV": arrhenius_activation_energy_uncertainty_ev,
+        },
         "temperature_uncertainty_K": temperature_uncertainty_k,
         "figures": [
             fig,
@@ -536,6 +970,9 @@ def plot_current_spectral_diagnostics(
     ]
     peak_energy = np.asarray([item["peak_energy_eV"] for item in metrics])
     fwhm_nm = np.asarray([item["fwhm_nm"] for item in metrics])
+    fwhm_uncertainty_nm = np.asarray(
+        [item["fwhm_uncertainty_nm"] for item in metrics]
+    )
 
     suffix = f" at {temperature_label}" if temperature_label else ""
     figures: list[Figure] = []
@@ -551,7 +988,8 @@ def plot_current_spectral_diagnostics(
     log_ax.set_yscale("log")
     log_ax.set_xlabel("Photon energy / eV")
     log_ax.set_ylabel("Counts per ms (log scale)")
-    log_ax.set_title(f"Log-scale EL spectra for {led_name}{suffix}")
+    log_ax.set_ylim(10)
+    log_ax.set_title(f"Log-scale EL spectra for {led_name}{suffix} at 77K")
     log_ax.grid(True, which="both", linestyle="--", alpha=0.5)
     log_ax.legend(title="Current")
     log_fig.tight_layout()
@@ -567,11 +1005,20 @@ def plot_current_spectral_diagnostics(
     figures.append(peak_fig)
 
     fwhm_fig, fwhm_ax = plt.subplots(figsize=(8, 5))
-    fwhm_ax.plot(currents, fwhm_nm, "o-")
+    fwhm_ax.errorbar(
+        currents,
+        fwhm_nm,
+        yerr=fwhm_uncertainty_nm,
+        fmt="o-",
+        capsize=3,
+        ecolor="black",
+        label="Wavelength uncertainty only (1 nm per edge)",
+    )
     fwhm_ax.set_xlabel("Current / mA")
     fwhm_ax.set_ylabel("Spectral FWHM / nm")
     fwhm_ax.set_title(f"Spectral width vs current for {led_name}{suffix}")
     fwhm_ax.grid(True, linestyle="--", alpha=0.5)
+    fwhm_ax.legend()
     fwhm_fig.tight_layout()
     figures.append(fwhm_fig)
 
@@ -592,6 +1039,7 @@ def plot_current_spectral_diagnostics(
         "current_mA": currents.tolist(),
         "peak_energy_eV": peak_energy.tolist(),
         "fwhm_nm": fwhm_nm.tolist(),
+        "fwhm_uncertainty_nm": fwhm_uncertainty_nm.tolist(),
         "figures": figures,
     }
 
@@ -599,22 +1047,20 @@ def plot_current_spectral_diagnostics(
 if __name__ == "__main__":
     script_folder = Path(__file__).resolve().parent
     run_analysis(
-        str(script_folder / "lt_data/spectral_data"),
+        str(script_folder / "spectra_data"), #todo change
         led_name="Unknown LED",
-        save_path=str(script_folder / "lt_data/figures" / "spectra_counts_vs_wavelength.png"),
         wl_range=(800, 1000),
+        temperature_label="300K"
     )
     plot_current_spectral_diagnostics(
         script_folder / "lt_data/spectral_data",
         led_name="Unknown LED",
-        save_prefix=script_folder / "lt_data/figures" / "spectra_current.png",
-        show=False,
+        show=True,
     )
     plot_spectral_vary_t(
         script_folder / "lt_data/spectral_vary_t",
         led_name="Unknown LED",
         wl_range=(800, 1000),
-        save_path=script_folder / "lt_data/figures" / "spectra_vary_temperature.png",
+        temperature_uncertainty_k=1.0,
         show=True,
     )
- 
